@@ -1,0 +1,757 @@
+import html
+import logging
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any
+
+import requests
+import streamlit as st
+
+
+# -----------------------------
+# App configuration
+# -----------------------------
+st.set_page_config(
+    page_title="Solana Token Risk Scanner",
+    page_icon="🦅",
+    layout="wide",
+)
+
+DB_PATH = "scanner_cache.db"
+DEXSCREENER_BASE_URL = "https://api.dexscreener.com"
+RUGCHECK_BASE_URL = "https://api.rugcheck.xyz"
+OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
+TELEGRAM_BASE_URL = "https://api.telegram.org"
+
+REQUEST_TIMEOUT = 12
+USER_AGENT = "SolanaTokenRiskScanner/1.0"
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+# -----------------------------
+# Database layer
+# -----------------------------
+def get_db_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    return conn
+
+
+def init_db() -> None:
+    with get_db_connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS processed_tokens (
+                token_address TEXT PRIMARY KEY,
+                scanned_at TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                passed INTEGER NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS deployer_history (
+                deployer_address TEXT PRIMARY KEY,
+                total_launches INTEGER NOT NULL DEFAULT 0,
+                rug_launches INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+
+def is_token_processed(token_address: str) -> bool:
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM processed_tokens WHERE token_address = ?",
+            (token_address,),
+        ).fetchone()
+    return row is not None
+
+
+def log_processed_token(token_address: str, score: int, passed: bool) -> None:
+    with get_db_connection() as conn:
+        conn.execute("""
+            INSERT INTO processed_tokens (token_address, scanned_at, score, passed)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(token_address) DO UPDATE SET
+                scanned_at = excluded.scanned_at,
+                score = excluded.score,
+                passed = excluded.passed
+        """, (
+            token_address,
+            datetime.now(timezone.utc).isoformat(),
+            score,
+            int(passed),
+        ))
+
+
+def get_deployer_metrics(deployer_address: str | None) -> dict[str, int]:
+    if not deployer_address:
+        return {"total": 0, "rugs": 0}
+
+    with get_db_connection() as conn:
+        row = conn.execute("""
+            SELECT total_launches, rug_launches
+            FROM deployer_history
+            WHERE deployer_address = ?
+        """, (deployer_address,)).fetchone()
+
+    if row is None:
+        return {"total": 0, "rugs": 0}
+
+    return {"total": int(row[0]), "rugs": int(row[1])}
+
+
+def log_deployer_activity(deployer_address: str | None, is_rug: bool) -> None:
+    if not deployer_address:
+        return
+
+    with get_db_connection() as conn:
+        conn.execute("""
+            INSERT INTO deployer_history (
+                deployer_address,
+                total_launches,
+                rug_launches
+            )
+            VALUES (?, 1, ?)
+            ON CONFLICT(deployer_address) DO UPDATE SET
+                total_launches = total_launches + 1,
+                rug_launches = rug_launches + excluded.rug_launches
+        """, (deployer_address, int(is_rug)))
+
+
+def clear_database() -> None:
+    with get_db_connection() as conn:
+        conn.execute("DELETE FROM processed_tokens")
+        conn.execute("DELETE FROM deployer_history")
+
+
+init_db()
+
+
+# -----------------------------
+# HTTP helpers
+# -----------------------------
+def get_json(url: str, headers: dict[str, str] | None = None) -> dict | list:
+    request_headers = {"User-Agent": USER_AGENT}
+
+    if headers:
+        request_headers.update(headers)
+
+    response = requests.get(
+        url,
+        headers=request_headers,
+        timeout=REQUEST_TIMEOUT,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def fetch_latest_solana_profiles() -> list[dict[str, Any]]:
+    url = f"{DEXSCREENER_BASE_URL}/token-profiles/latest/v1"
+
+    try:
+        payload = get_json(url)
+
+        if not isinstance(payload, list):
+            return []
+
+        return [
+            profile
+            for profile in payload
+            if profile.get("chainId") == "solana"
+            and profile.get("tokenAddress")
+        ]
+
+    except requests.RequestException as exc:
+        logger.warning("DexScreener profile request failed: %s", exc)
+        return []
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def fetch_token_pairs(token_address: str) -> list[dict[str, Any]]:
+    url = f"{DEXSCREENER_BASE_URL}/token-pairs/v1/solana/{token_address}"
+
+    try:
+        payload = get_json(url)
+        return payload if isinstance(payload, list) else []
+
+    except requests.RequestException as exc:
+        logger.warning("DexScreener pair request failed for %s: %s", token_address, exc)
+        return []
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_rugcheck_report(token_address: str) -> dict[str, Any]:
+    url = f"{RUGCHECK_BASE_URL}/v1/tokens/{token_address}/report"
+
+    try:
+        payload = get_json(url)
+        return payload if isinstance(payload, dict) else {"error": "Unexpected RugCheck response."}
+
+    except requests.RequestException as exc:
+        logger.warning("RugCheck request failed for %s: %s", token_address, exc)
+        return {"error": str(exc)}
+
+
+# -----------------------------
+# Parsing and scoring
+# -----------------------------
+def numeric(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def choose_best_pair(pairs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    solana_pairs = [
+        pair for pair in pairs
+        if pair.get("chainId") == "solana"
+    ]
+
+    if not solana_pairs:
+        return None
+
+    return max(
+        solana_pairs,
+        key=lambda pair: numeric(pair.get("liquidity", {}).get("usd")),
+    )
+
+
+def extract_pair_metrics(pair: dict[str, Any]) -> dict[str, Any]:
+    txns_5m = pair.get("txns", {}).get("m5", {})
+    volume = pair.get("volume", {})
+    liquidity = pair.get("liquidity", {})
+    price_change = pair.get("priceChange", {})
+    base_token = pair.get("baseToken", {})
+
+    return {
+        "name": base_token.get("name", "Unknown"),
+        "symbol": base_token.get("symbol", "UNKNOWN"),
+        "address": base_token.get("address", ""),
+        "pair_address": pair.get("pairAddress", ""),
+        "dex_id": pair.get("dexId", "Unknown"),
+        "url": pair.get("url", ""),
+        "buys_5m": int(numeric(txns_5m.get("buys"))),
+        "sells_5m": int(numeric(txns_5m.get("sells"))),
+        "volume_1h": numeric(volume.get("h1")),
+        "liquidity": numeric(liquidity.get("usd")),
+        "fdv": numeric(pair.get("fdv")),
+        "price_change_5m": numeric(price_change.get("m5")),
+        "price_change_1h": numeric(price_change.get("h1")),
+    }
+
+
+def infer_deployer_address(rugcheck_report: dict[str, Any]) -> str | None:
+    for key in ("creator", "deployer", "owner", "mintAuthority"):
+        value = rugcheck_report.get(key)
+        if isinstance(value, str) and value:
+            return value
+
+    token_meta = rugcheck_report.get("tokenMeta", {})
+    if isinstance(token_meta, dict):
+        for key in ("creator", "deployer", "owner"):
+            value = token_meta.get(key)
+            if isinstance(value, str) and value:
+                return value
+
+    return None
+
+
+def extract_rugcheck_risk(rugcheck_report: dict[str, Any]) -> dict[str, Any]:
+    if "error" in rugcheck_report:
+        return {
+            "available": False,
+            "score": None,
+            "danger_count": 0,
+            "summary": "RugCheck data was unavailable.",
+        }
+
+    score = numeric(rugcheck_report.get("score"), default=-1)
+    risks = rugcheck_report.get("risks", [])
+    risks = risks if isinstance(risks, list) else []
+
+    danger_count = 0
+    labels = []
+
+    for risk in risks:
+        if not isinstance(risk, dict):
+            continue
+
+        level = str(risk.get("level", "")).lower()
+        name = str(risk.get("name", "Unknown risk"))
+
+        if level in {"danger", "critical", "high"}:
+            danger_count += 1
+            labels.append(name)
+
+    summary = ", ".join(labels[:3]) if labels else "No high-severity risks reported."
+
+    return {
+        "available": True,
+        "score": score,
+        "danger_count": danger_count,
+        "summary": summary,
+    }
+
+
+def calculate_risk_score(
+    metrics: dict[str, Any],
+    rugcheck: dict[str, Any],
+    deployer: dict[str, int],
+    min_buys_5m: int,
+    min_volume_1h: float,
+    enforce_dump_kill_switch: bool,
+    blacklist_repeat_offenders: bool,
+) -> tuple[int, list[str], bool]:
+    score = 100
+    reasons: list[str] = []
+
+    buys = metrics["buys_5m"]
+    sells = metrics["sells_5m"]
+    volume_1h = metrics["volume_1h"]
+    liquidity = metrics["liquidity"]
+    price_change_5m = metrics["price_change_5m"]
+
+    if buys < min_buys_5m:
+        score -= 15
+        reasons.append(f"Low buy activity: {buys} buys in 5 minutes.")
+
+    if volume_1h < min_volume_1h:
+        score -= 15
+        reasons.append(f"Low 1-hour volume: ${volume_1h:,.0f}.")
+
+    if liquidity < 10_000:
+        score -= 25
+        reasons.append(f"Low liquidity: ${liquidity:,.0f}.")
+
+    if enforce_dump_kill_switch and sells > max(1, buys * 3):
+        score -= 35
+        reasons.append(f"Dump kill switch: {sells} sells vs {buys} buys.")
+
+    if price_change_5m <= -20:
+        score -= 20
+        reasons.append(f"Sharp 5-minute decline: {price_change_5m:.1f}%.")
+
+    if rugcheck["available"]:
+        if rugcheck["score"] >= 500:
+            score -= 30
+            reasons.append(f"Elevated RugCheck score: {rugcheck['score']:.0f}.")
+        elif rugcheck["score"] >= 200:
+            score -= 15
+            reasons.append(f"Moderate RugCheck score: {rugcheck['score']:.0f}.")
+
+        if rugcheck["danger_count"] > 0:
+            penalty = min(30, rugcheck["danger_count"] * 10)
+            score -= penalty
+            reasons.append(f"{rugcheck['danger_count']} high-severity RugCheck signal(s).")
+
+    if blacklist_repeat_offenders and deployer["rugs"] > 0:
+        score -= min(40, deployer["rugs"] * 15)
+        reasons.append(f"Creator history includes {deployer['rugs']} recorded rug flag(s).")
+
+    score = max(0, min(100, score))
+    passed = score >= 70 and not (
+        enforce_dump_kill_switch and sells > max(1, buys * 3)
+    )
+
+    if not reasons:
+        reasons.append("No configured high-risk heuristic was triggered.")
+
+    return score, reasons, passed
+
+
+# -----------------------------
+# Optional integrations
+# -----------------------------
+def send_telegram_alert(bot_token: str, chat_id: str, message: str) -> tuple[bool, str]:
+    if not bot_token or not chat_id:
+        return False, "Bot token or chat ID is missing."
+
+    url = f"{TELEGRAM_BASE_URL}/bot{bot_token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": message,
+        "parse_mode": "Markdown",
+        "disable_web_page_preview": True,
+    }
+
+    try:
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT)
+        response.raise_for_status()
+        return True, "Alert sent."
+
+    except requests.RequestException as exc:
+        logger.warning("Telegram delivery failed: %s", exc)
+        return False, str(exc)
+
+
+def request_ai_risk_audit(
+    api_key: str,
+    model_name: str,
+    token_meta: dict[str, Any],
+    risk_score: int,
+    risk_reasons: list[str],
+    rugcheck: dict[str, Any],
+) -> str:
+    if not api_key:
+        return "AI audit skipped because no OpenAI API key was supplied."
+
+    prompt = f"""
+Provide a cautious blockchain token-risk summary in at most three sentences.
+
+Token: {token_meta["name"]} ({token_meta["symbol"]})
+Contract: {token_meta["address"]}
+Five-minute flow: {token_meta["buys_5m"]} buys, {token_meta["sells_5m"]} sells
+One-hour volume: ${token_meta["volume_1h"]:,.2f}
+Liquidity: ${token_meta["liquidity"]:,.2f}
+Heuristic risk score: {risk_score}/100
+Risk signals: {"; ".join(risk_reasons)}
+RugCheck status: {rugcheck["summary"]}
+
+Do not predict price, promise returns, or call the asset safe. State that this is heuristic data and not financial advice.
+"""
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    payload = {
+        "model": model_name,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a cautious cryptocurrency security analyst.",
+            },
+            {
+                "role": "user",
+                "content": prompt,
+            },
+        ],
+        "temperature": 0.2,
+    }
+
+    try:
+        response = requests.post(
+            OPENAI_CHAT_URL,
+            headers=headers,
+            json=payload,
+            timeout=20,
+        )
+        response.raise_for_status()
+
+        data = response.json()
+        return data["choices"][0]["message"]["content"].strip()
+
+    except requests.RequestException as exc:
+        return f"AI audit unavailable: {exc}"
+    except (KeyError, IndexError, TypeError) as exc:
+        return f"AI response could not be parsed: {exc}"
+
+
+def trigger_audio_alert() -> None:
+    st.components.v1.html("""
+        <script>
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const oscillator = ctx.createOscillator();
+        const gain = ctx.createGain();
+
+        oscillator.frequency.value = 880;
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+
+        oscillator.connect(gain);
+        gain.connect(ctx.destination);
+        oscillator.start();
+        oscillator.stop(ctx.currentTime + 0.35);
+        </script>
+    """, height=0)
+
+
+# -----------------------------
+# UI helpers
+# -----------------------------
+def render_token_card(result: dict[str, Any]) -> None:
+    metrics = result["metrics"]
+    score = result["score"]
+    passed = result["passed"]
+    reasons = result["reasons"]
+    rugcheck = result["rugcheck"]
+    ai_audit = result.get("ai_audit")
+
+    css_class = "pass-card" if passed else "risk-card"
+    status = "PASSING HEURISTICS" if passed else "HIGHER RISK / REVIEW"
+
+    safe_name = html.escape(metrics["name"])
+    safe_symbol = html.escape(metrics["symbol"])
+    safe_url = html.escape(metrics["url"])
+
+    st.markdown(f"""
+        <div class="{css_class}">
+            <h3>{safe_name} ({safe_symbol}) — Score: {score}/100</h3>
+            <p><strong>Status:</strong> {status}</p>
+            <p>
+                <strong>5m flow:</strong> {metrics["buys_5m"]} buys / {metrics["sells_5m"]} sells |
+                <strong>1h volume:</strong> ${metrics["volume_1h"]:,.0f} |
+                <strong>Liquidity:</strong> ${metrics["liquidity"]:,.0f}
+            </p>
+            <p><strong>RugCheck:</strong> {html.escape(rugcheck["summary"])}</p>
+        </div>
+    """, unsafe_allow_html=True)
+
+    st.caption(f"Contract: `{metrics['address']}` | DEX: {metrics['dex_id']}")
+
+    if safe_url:
+        st.link_button("Open on DexScreener", safe_url)
+
+    with st.expander("Risk signals"):
+        for reason in reasons:
+            st.write(f"- {reason}")
+
+    if ai_audit:
+        st.info(ai_audit)
+
+
+# -----------------------------
+# Scanning pipeline
+# -----------------------------
+def execute_pipeline_scan(
+    max_profiles: int,
+    min_buys_5m: int,
+    min_volume_1h: float,
+    enforce_dump_kill_switch: bool,
+    blacklist_repeat_offenders: bool,
+    run_ai_audit: bool,
+    openai_api_key: str,
+    openai_model: str,
+    send_alerts: bool,
+    telegram_token: str,
+    telegram_chat_id: str,
+    enable_audio: bool,
+) -> list[dict[str, Any]]:
+    profiles = fetch_latest_solana_profiles()
+
+    if not profiles:
+        st.warning("No recent Solana token profiles were returned by DexScreener.")
+        return []
+
+    candidates = profiles[:max_profiles]
+    results: list[dict[str, Any]] = []
+
+    progress = st.progress(0, text="Scanning token profiles...")
+
+    for index, profile in enumerate(candidates, start=1):
+        token_address = profile.get("tokenAddress", "")
+
+        if not token_address:
+            continue
+
+        pairs = fetch_token_pairs(token_address)
+        pair = choose_best_pair(pairs)
+
+        if pair is None:
+            continue
+
+        metrics = extract_pair_metrics(pair)
+        rugcheck_raw = fetch_rugcheck_report(token_address)
+        rugcheck = extract_rugcheck_risk(rugcheck_raw)
+
+        deployer_address = infer_deployer_address(rugcheck_raw)
+        deployer = get_deployer_metrics(deployer_address)
+
+        score, reasons, passed = calculate_risk_score(
+            metrics=metrics,
+            rugcheck=rugcheck,
+            deployer=deployer,
+            min_buys_5m=min_buys_5m,
+            min_volume_1h=min_volume_1h,
+            enforce_dump_kill_switch=enforce_dump_kill_switch,
+            blacklist_repeat_offenders=blacklist_repeat_offenders,
+        )
+
+        log_processed_token(token_address, score, passed)
+
+        result = {
+            "metrics": metrics,
+            "rugcheck": rugcheck,
+            "deployer": deployer,
+            "score": score,
+            "reasons": reasons,
+            "passed": passed,
+        }
+
+        if run_ai_audit:
+            result["ai_audit"] = request_ai_risk_audit(
+                api_key=openai_api_key,
+                model_name=openai_model,
+                token_meta=metrics,
+                risk_score=score,
+                risk_reasons=reasons,
+                rugcheck=rugcheck,
+            )
+
+        if passed and send_alerts:
+            alert_message = (
+                f"*Token scanner alert*
+"
+                f"*{metrics['name']}* ({metrics['symbol']})
+"
+                f"Score: *{score}/100*
+"
+                f"5m: {metrics['buys_5m']} buys / {metrics['sells_5m']} sells
+"
+                f"Liquidity: ${metrics['liquidity']:,.0f}
+"
+                f"Contract: `{metrics['address']}`
+"
+                f"Review independently; this is not financial advice."
+            )
+            send_telegram_alert(
+                bot_token=telegram_token,
+                chat_id=telegram_chat_id,
+                message=alert_message,
+            )
+
+        if passed and enable_audio:
+            trigger_audio_alert()
+
+        results.append(result)
+        progress.progress(index / len(candidates), text=f"Scanned {index}/{len(candidates)} profiles")
+
+    progress.empty()
+    return sorted(results, key=lambda item: item["score"], reverse=True)
+
+
+# -----------------------------
+# Streamlit interface
+# -----------------------------
+st.markdown("""
+<style>
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+    .stButton > button {
+        width: 100%;
+        font-weight: 700;
+        border-radius: 8px;
+    }
+    .risk-card {
+        background-color: #ff4b4b1a;
+        border-left: 5px solid #ff4b4b;
+        padding: 15px;
+        border-radius: 6px;
+        margin-bottom: 12px;
+    }
+    .pass-card {
+        background-color: #2386361a;
+        border-left: 5px solid #238636;
+        padding: 15px;
+        border-radius: 6px;
+        margin-bottom: 12px;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+st.title("🦅 Solana Token Risk Scanner")
+st.caption(
+    "DexScreener discovery, basic on-chain risk signals, optional RugCheck data, "
+    "and optional AI summaries. This tool does not provide investment advice."
+)
+
+with st.sidebar:
+    st.header("Scan controls")
+
+    max_profiles = st.slider(
+        "Profiles per scan",
+        min_value=1,
+        max_value=20,
+        value=8,
+        help="Smaller scans reduce API traffic and improve responsiveness.",
+    )
+
+    min_buys_5m = st.slider(
+        "Minimum 5-minute buys",
+        min_value=0,
+        max_value=100,
+        value=15,
+    )
+
+    min_volume_1h = st.number_input(
+        "Minimum 1-hour volume (USD)",
+        min_value=0,
+        value=5000,
+        step=1000,
+    )
+
+    enforce_dump_kill_switch = st.toggle(
+        "Enable 3:1 sell-pressure kill switch",
+        value=True,
+    )
+
+    blacklist_repeat_offenders = st.toggle(
+        "Penalize locally recorded repeat offenders",
+        value=True,
+    )
+
+    st.divider()
+    st.header("Telegram alerts")
+
+    telegram_token = st.text_input("Bot token", type="password")
+    telegram_chat_id = st.text_input("Chat ID")
+    send_alerts = st.checkbox("Send alerts for passing tokens", value=False)
+
+    st.divider()
+    st.header("AI audit")
+
+    openai_api_key = st.text_input("OpenAI API key", type="password")
+    openai_model = st.selectbox(
+        "Model",
+        options=["gpt-4o-mini", "gpt-4o"],
+        index=0,
+    )
+    run_ai_audit = st.checkbox("Generate AI risk summary", value=False)
+
+    st.divider()
+    enable_audio = st.checkbox("Play sound for passing tokens", value=False)
+
+    if st.button("Clear local scanner history"):
+        clear_database()
+        st.success("Local scanner history cleared.")
+
+
+scan_now = st.button("⚡ Scan recent Solana token profiles", type="primary")
+
+if scan_now:
+    with st.spinner("Requesting market and risk data..."):
+        results = execute_pipeline_scan(
+            max_profiles=max_profiles,
+            min_buys_5m=min_buys_5m,
+            min_volume_1h=float(min_volume_1h),
+            enforce_dump_kill_switch=enforce_dump_kill_switch,
+            blacklist_repeat_offenders=blacklist_repeat_offenders,
+            run_ai_audit=run_ai_audit,
+            openai_api_key=openai_api_key,
+            openai_model=openai_model,
+            send_alerts=send_alerts,
+            telegram_token=telegram_token,
+            telegram_chat_id=telegram_chat_id,
+            enable_audio=enable_audio,
+        )
+
+    if not results:
+        st.info("No usable Solana pairs were found in this scan.")
+    else:
+        total = len(results)
+        passing = sum(1 for result in results if result["passed"])
+
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Pairs reviewed", total)
+        col2.metric("Passing configured heuristics", passing)
+        col3.metric("Higher-risk / review", total - passing)
+
+        st.divider()
+
+        for result in results:
+            render_token_card(result)
